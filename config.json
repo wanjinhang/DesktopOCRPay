@@ -1,0 +1,29 @@
+{
+  "app": {
+    "title": "桌面扫码收款助手",
+    "version": "1.0.0"
+  },
+  "allinpay": {
+    "org_id": "YOUR_ORG_ID",
+    "cus_id": "YOUR_CUS_ID",
+    "app_id": "YOUR_APP_ID",
+    "sm4_key": "YOUR_SM4_KEY",
+    "sign_type": "YOUR_SIGN_TYPE",
+    "md5_key": "YOUR_MD5_KEY",
+    "pri_key": "YOUR_PRI_KEY",
+    "pub_key": "YOUR_PUB_KEY",
+    "environment": "sandbox",
+    "api_base_url": "https://sandbox.allinpay.com/api"
+  },
+  "ocr": {
+    "lang": "ch",
+    "use_gpu": false,
+    "confidence_threshold": 0.7
+  },
+  "scanner": {
+    "type": "keyboard",
+    "prefix": "",
+    "suffix": "\r",
+    "timeout_seconds": 60
+  }
+}
