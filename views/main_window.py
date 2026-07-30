@@ -492,41 +492,68 @@ class MainWindow(QMainWindow):
             # Save transaction record
             from core.transaction_store import TransactionStore
             store = TransactionStore()
+            pay_time = time.strftime('%Y-%m-%d %H:%M:%S')
             store.add({
                 "req_sn": self.current_req_sn,
                 "trx_id": trx_id,
                 "amount": int(round(self.current_amount * 100)),
-                elif result.get("retcode") == "SUCCESS":
-                    trx_id = result.get("trxid", "N/A")
-                    self.log(f"✅ 支付成功! 通联流水号: {trx_id}")
-                    QMessageBox.information(self, "支付成功",
-                        f"金额: ¥{self.current_amount:.2f}\n"
-                        f"流水号: {trx_id}")
-                    # 语音播报
-                    from utils.config import AppConfig
-                    voice_cfg = AppConfig().get('voice')
-                    if voice_cfg and voice_cfg.get('enabled', True):
-                        try:
-                            from core.voice import VoiceBroadcast
-                            VoiceBroadcast.speak_amount(self.current_amount, success=True)
-                        except Exception:
-                            pass  # 语音失败不影响主流程
-                    self.clear_result()
-                else:
-                    retmsg = result.get("retmsg", "未知错误")
-                    self.log(f"❌ 支付失败: {retmsg}")
-                    QMessageBox.warning(self, "支付失败",
-                        f"错误码: {result.get('retcode')}\n说明: {retmsg}")
-                    # 语音播报失败
-                    from utils.config import AppConfig
-                    voice_cfg = AppConfig().get('voice')
-                    if voice_cfg and voice_cfg.get('enabled', True):
-                        try:
-                            from core.voice import VoiceBroadcast
-                            VoiceBroadcast.speak("收款失败")
-                        except Exception:
-                            pass
-                    self.pay_btn.setEnabled(True)
+                "body": self.body_input.text() or "桌面收款",
+                "time": pay_time,
+                "status": "success",
+            })
+            QMessageBox.information(self, "支付成功",
+                f"金额: ¥{self.current_amount:.2f}\n"
+                f"流水号: {trx_id}")
+            # 语音播报
+            voice_cfg = AppConfig().get('voice')
+            if voice_cfg and voice_cfg.get('enabled', True):
+                try:
+                    from core.voice import VoiceBroadcast
+                    VoiceBroadcast.speak_amount(self.current_amount, success=True)
+                except Exception:
+                    pass  # 语音失败不影响主流程
+            # 打印小票
+            printer_cfg = AppConfig().get('printer')
+            if printer_cfg and printer_cfg.get('enabled', False):
+                try:
+                    from core.printer import ReceiptPrinter
+                    p = ReceiptPrinter()
+                    connected = False
+                    t = printer_cfg.get('type', 'USB自动')
+                    if 'USB' in t:
+                        connected = p.connect_usb(printer_cfg.get('vid'), printer_cfg.get('pid'))
+                    elif '串口' in t:
+                        connected = p.connect_serial(printer_cfg.get('port'), int(printer_cfg.get('baud', 9600)))
+                    elif '网络' in t:
+                        connected = p.connect_network(printer_cfg.get('ip'), int(printer_cfg.get('net_port', 9100)))
+                    if connected:
+                        p.print_receipt(
+                            merchant_name=printer_cfg.get('merchant', '扫码收款助手'),
+                            amount_yuan=self.current_amount,
+                            trx_id=trx_id,
+                            req_sn=self.current_req_sn or "",
+                            pay_time=pay_time,
+                            body=self.body_input.text() or "桌面收款"
+                        )
+                        p.disconnect()
+                        self.log("🖨️ 小票已打印")
+                except Exception:
+                    self.log("⚠️ 小票打印失败")
+            self.clear_result()
+        else:
+            retmsg = result.get("retmsg", "未知错误")
+            self.log(f"❌ 支付失败: {retmsg}")
+            QMessageBox.warning(self, "支付失败",
+                f"错误码: {result.get('retcode')}\n说明: {retmsg}")
+            # 语音播报失败
+            voice_cfg = AppConfig().get('voice')
+            if voice_cfg and voice_cfg.get('enabled', True):
+                try:
+                    from core.voice import VoiceBroadcast
+                    VoiceBroadcast.speak("收款失败")
+                except Exception:
+                    pass
+            self.pay_btn.setEnabled(True)
 
     # ── 交易记录 ────────────────────────────────────────────
 
@@ -542,6 +569,12 @@ class MainWindow(QMainWindow):
         """打开语音设置"""
         from views.voice_config import VoiceConfigDialog
         dialog = VoiceConfigDialog(self)
+        dialog.exec_()
+
+    def open_printer_config(self):
+        """打开打印机设置"""
+        from views.printer_config import PrinterConfigDialog
+        dialog = PrinterConfigDialog(self)
         dialog.exec_()
 
     def clear_result(self):
