@@ -1,10 +1,13 @@
 import json
+import logging
 import time
 
 import requests
 
 from utils.config import AppConfig
 from utils.crypto_utils import build_signed_payload
+
+logger = logging.getLogger(__name__)
 
 
 class AllinpayClient:
@@ -51,9 +54,20 @@ class AllinpayClient:
         for attempt in range(3):
             try:
                 resp = requests.post(url, json=payload, timeout=30)
-                result = resp.json()
-                return result
+                logger.info(f"通联API响应状态码: {resp.status_code}")
+                try:
+                    result = resp.json()
+                    logger.info(f"通联API响应: {json.dumps(result, ensure_ascii=False)[:500]}")
+                    return result
+                except json.JSONDecodeError as e:
+                    logger.error(f"通联API响应JSON解析失败: {e}, 原始内容: {resp.text[:500]}")
+                    return {
+                        "error": f"API响应JSON解析失败: {str(e)}",
+                        "retcode": "PARSE_ERROR",
+                        "retmsg": resp.text[:200]
+                    }
             except requests.RequestException as e:
+                logger.warning(f"通联API网络请求失败(尝试{attempt + 1}/3): {e}")
                 if attempt < 2:
                     time.sleep(2)
                     continue
@@ -71,6 +85,15 @@ class AllinpayClient:
         url = f"{self.base_url}/apiweb/unitorder/query"
         try:
             resp = requests.post(url, json=payload, timeout=30)
-            return resp.json()
+            logger.info(f"通联查询响应状态码: {resp.status_code}")
+            try:
+                return resp.json()
+            except json.JSONDecodeError as e:
+                logger.error(f"通联查询响应JSON解析失败: {e}, 原始内容: {resp.text[:500]}")
+                return {
+                    "error": f"查询响应JSON解析失败: {str(e)}",
+                    "retcode": "PARSE_ERROR"
+                }
         except requests.RequestException as e:
+            logger.error(f"通联查询网络请求失败: {e}")
             return {"error": f"网络请求失败: {str(e)}", "retcode": "NET_ERROR"}

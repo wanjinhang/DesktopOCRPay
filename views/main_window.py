@@ -10,6 +10,7 @@ import os, time, uuid
 from core.ocr_engine import OCREngine
 from core.allinpay_client import AllinpayClient
 from core.payment_flow import ScanListener
+from views.tray_manager import TrayManager
 
 
 class AmountWorker(QThread):
@@ -83,6 +84,10 @@ class MainWindow(QMainWindow):
         self.current_req_sn = None
         self.setup_ui()
 
+        # 系统托盘
+        self.tray = TrayManager(self)
+        self.tray.show()
+
     def setup_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
@@ -138,6 +143,12 @@ class MainWindow(QMainWindow):
         self.retry_btn = QPushButton("🔄 重新截图")
         self.retry_btn.clicked.connect(self.start_capture)
         layout.addWidget(self.retry_btn)
+
+    def closeEvent(self, event):
+        """关闭按钮最小化到托盘"""
+        self.hide()
+        self.tray.show_message("扫码收款助手", "程序已最小化到系统托盘")
+        event.ignore()
 
     def log(self, msg):
         self.log_area.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
