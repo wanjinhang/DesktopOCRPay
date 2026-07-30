@@ -199,6 +199,17 @@ class MainWindow(QMainWindow):
         self.body_input.setPlaceholderText("例如：商品购买")
         layout.addWidget(self.body_input)
 
+        # 交易记录按钮
+        self.history_btn = QPushButton("📋 交易记录 & 退款")
+        self.history_btn.setMinimumHeight(36)
+        self.history_btn.clicked.connect(self.open_refund_panel)
+        layout.addWidget(self.history_btn)
+
+        self.voice_btn = QPushButton("🔊 语音设置")
+        self.voice_btn.setMinimumHeight(36)
+        self.voice_btn.clicked.connect(self.open_voice_config)
+        layout.addWidget(self.voice_btn)
+
         # 确认收款按钮
         self.pay_btn = QPushButton("💰 确认收款")
         self.pay_btn.setMinimumHeight(48)
@@ -224,6 +235,12 @@ class MainWindow(QMainWindow):
         self.clear_btn = QPushButton("🧹 清空结果")
         self.clear_btn.clicked.connect(self.clear_result)
         bottom_row.addWidget(self.clear_btn)
+
+        self.printer_btn = QPushButton("🖨️ 打印机设置")
+        self.printer_btn.setMinimumHeight(36)
+        self.printer_btn.clicked.connect(self.open_printer_config)
+        bottom_row.addWidget(self.printer_btn)
+
         layout.addLayout(bottom_row)
 
     # ── 配置读取 ────────────────────────────────────────────
@@ -439,6 +456,7 @@ class MainWindow(QMainWindow):
 
     def on_barcode_scanned(self, auth_code):
         self.log(f"📱 收到付款码: {auth_code[:6]}******")
+        self._last_auth_code = auth_code
         self._do_pay(auth_code)
 
     def on_scan_timeout(self):
@@ -471,18 +489,60 @@ class MainWindow(QMainWindow):
         elif result.get("retcode") == "SUCCESS":
             trx_id = result.get("trxid", "N/A")
             self.log(f"✅ 支付成功! 通联流水号: {trx_id}")
-            QMessageBox.information(self, "支付成功",
-                f"金额: ¥{self.current_amount:.2f}\n"
-                f"流水号: {trx_id}")
-            self.clear_result()
-        else:
-            retmsg = result.get("retmsg", "未知错误")
-            self.log(f"❌ 支付失败: {retmsg}")
-            QMessageBox.warning(self, "支付失败",
-                f"错误码: {result.get('retcode')}\n说明: {retmsg}")
-            self.pay_btn.setEnabled(True)
+            # Save transaction record
+            from core.transaction_store import TransactionStore
+            store = TransactionStore()
+            store.add({
+                "req_sn": self.current_req_sn,
+                "trx_id": trx_id,
+                "amount": int(round(self.current_amount * 100)),
+                elif result.get("retcode") == "SUCCESS":
+                    trx_id = result.get("trxid", "N/A")
+                    self.log(f"✅ 支付成功! 通联流水号: {trx_id}")
+                    QMessageBox.information(self, "支付成功",
+                        f"金额: ¥{self.current_amount:.2f}\n"
+                        f"流水号: {trx_id}")
+                    # 语音播报
+                    from utils.config import AppConfig
+                    voice_cfg = AppConfig().get('voice')
+                    if voice_cfg and voice_cfg.get('enabled', True):
+                        try:
+                            from core.voice import VoiceBroadcast
+                            VoiceBroadcast.speak_amount(self.current_amount, success=True)
+                        except Exception:
+                            pass  # 语音失败不影响主流程
+                    self.clear_result()
+                else:
+                    retmsg = result.get("retmsg", "未知错误")
+                    self.log(f"❌ 支付失败: {retmsg}")
+                    QMessageBox.warning(self, "支付失败",
+                        f"错误码: {result.get('retcode')}\n说明: {retmsg}")
+                    # 语音播报失败
+                    from utils.config import AppConfig
+                    voice_cfg = AppConfig().get('voice')
+                    if voice_cfg and voice_cfg.get('enabled', True):
+                        try:
+                            from core.voice import VoiceBroadcast
+                            VoiceBroadcast.speak("收款失败")
+                        except Exception:
+                            pass
+                    self.pay_btn.setEnabled(True)
+
+    # ── 交易记录 ────────────────────────────────────────────
+
+    def open_refund_panel(self):
+        """打开交易记录/退款面板"""
+        from views.refund_panel import RefundPanel
+        dialog = RefundPanel(self)
+        dialog.exec_()
 
     # ── 工具 ────────────────────────────────────────────────
+
+    def open_voice_config(self):
+        """打开语音设置"""
+        from views.voice_config import VoiceConfigDialog
+        dialog = VoiceConfigDialog(self)
+        dialog.exec_()
 
     def clear_result(self):
         self.current_amount = None

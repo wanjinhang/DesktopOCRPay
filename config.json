@@ -26,6 +26,11 @@
     "suffix": "\r",
     "timeout_seconds": 60
   },
+  "voice": {
+    "enabled": true,
+    "volume": 80,
+    "speed": 200
+  },
   "monitor": {
     "enabled": false,
     "region": {
