@@ -1,0 +1,263 @@
+from PyQt5.QtWidgets import (
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QPushButton, QLabel, QLineEdit, QTextEdit, QMessageBox,
+    QFrame, QApplication
+)
+from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
+from PyQt5.QtGui import QFont, QPixmap, QIcon
+import os, time, uuid
+
+from core.ocr_engine import OCREngine
+from core.allinpay_client import AllinpayClient
+from core.payment_flow import ScanListener
+
+
+class AmountWorker(QThread):
+    """后台OCR工作线程"""
+    finished = pyqtSignal(object, object)  # (amount, results)
+
+    def __init__(self, ocr_engine, image_path):
+        super().__init__()
+        self.ocr_engine = ocr_engine
+        self.image_path = image_path
+
+    def run(self):
+        try:
+            results = self.ocr_engine.recognize(self.image_path)
+            amount = self.ocr_engine.extract_amount(results)
+            all_amounts = self.ocr_engine.extract_all_amounts(results)
+            self.finished.emit(amount, {"results": results, "all_amounts": all_amounts})
+        except Exception as e:
+            self.finished.emit(None, str(e))
+
+
+class PayWorker(QThread):
+    """后台支付工作线程"""
+    finished = pyqtSignal(dict)
+
+    def __init__(self, client, trx_amt, req_sn, auth_code, body):
+        super().__init__()
+        self.client = client
+        self.trx_amt = trx_amt
+        self.req_sn = req_sn
+        self.auth_code = auth_code
+        self.body = body
+
+    def run(self):
+        try:
+            result = self.client.scan_qr_pay(
+                trx_amt=self.trx_amt,
+                req_sn=self.req_sn,
+                auth_code=self.auth_code,
+                body=self.body
+            )
+            self.finished.emit(result)
+        except Exception as e:
+            self.finished.emit({"error": str(e)})
+
+
+class ScanWaitWorker(QThread):
+    """后台扫码监听线程"""
+    code_received = pyqtSignal(str)
+    timeout_triggered = pyqtSignal()
+
+    def __init__(self, timeout=60):
+        super().__init__()
+        self.timeout = timeout
+
+    def run(self):
+        listener = ScanListener(timeout=self.timeout)
+        listener.code_received.connect(self.code_received.emit)
+        listener.timeout_signal.connect(self.timeout_triggered.emit)
+        listener.run()  # blocking
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("桌面扫码收款助手")
+        self.setMinimumSize(480, 640)
+        self.ocr_engine = None
+        self.allinpay_client = None
+        self.current_amount = None
+        self.current_req_sn = None
+        self.setup_ui()
+
+    def setup_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setSpacing(16)
+        layout.setContentsMargins(24, 24, 24, 24)
+
+        # 标题
+        title = QLabel("💳 扫码收款助手")
+        title.setFont(QFont("Microsoft YaHei", 18, QFont.Bold))
+        title.setAlignment(Qt.AlignCenter)
+        layout.addWidget(title)
+
+        # 截图按钮
+        self.capture_btn = QPushButton("📷 截图识别金额")
+        self.capture_btn.setMinimumHeight(48)
+        self.capture_btn.setFont(QFont("Microsoft YaHei", 14))
+        self.capture_btn.clicked.connect(self.start_capture)
+        layout.addWidget(self.capture_btn)
+
+        # 金额显示区域
+        layout.addWidget(QLabel("识别结果："))
+        self.amount_display = QLineEdit()
+        self.amount_display.setFont(QFont("Microsoft YaHei", 28, QFont.Bold))
+        self.amount_display.setAlignment(Qt.AlignCenter)
+        self.amount_display.setReadOnly(True)
+        self.amount_display.setPlaceholderText("等待识别...")
+        layout.addWidget(self.amount_display)
+
+        # 订单标题
+        layout.addWidget(QLabel("订单标题（可选）："))
+        self.body_input = QLineEdit()
+        self.body_input.setPlaceholderText("例如：商品购买")
+        layout.addWidget(self.body_input)
+
+        # 确认收款按钮
+        self.pay_btn = QPushButton("💰 确认收款")
+        self.pay_btn.setMinimumHeight(48)
+        self.pay_btn.setFont(QFont("Microsoft YaHei", 14))
+        self.pay_btn.setEnabled(False)
+        self.pay_btn.clicked.connect(self.start_payment)
+        layout.addWidget(self.pay_btn)
+
+        # 状态日志
+        layout.addWidget(QLabel("运行日志："))
+        self.log_area = QTextEdit()
+        self.log_area.setReadOnly(True)
+        self.log_area.setMaximumHeight(180)
+        self.log_area.setFont(QFont("Consolas", 10))
+        layout.addWidget(self.log_area)
+
+        # 重新识别
+        self.retry_btn = QPushButton("🔄 重新截图")
+        self.retry_btn.clicked.connect(self.start_capture)
+        layout.addWidget(self.retry_btn)
+
+    def log(self, msg):
+        self.log_area.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+    def start_capture(self):
+        """启动截图选区"""
+        self.hide()
+        QTimer.singleShot(300, self._do_capture)
+
+    def _do_capture(self):
+        from views.capture_overlay import CaptureOverlay
+        self.overlay = CaptureOverlay()
+        self.overlay.show()
+        self._check_capture()
+
+    def _check_capture(self):
+        if hasattr(self, 'overlay') and self.overlay.isVisible():
+            QTimer.singleShot(200, self._check_capture)
+            return
+        capture_path = getattr(self.overlay, 'capture_path', None)
+        if capture_path and os.path.exists(capture_path):
+            self.log("截图成功，开始OCR识别...")
+            self.process_ocr(capture_path)
+        else:
+            self.log("截图取消")
+            self.show()
+
+    def process_ocr(self, image_path):
+        if self.ocr_engine is None:
+            self.log("正在加载OCR引擎（首次加载较慢）...")
+            self.ocr_engine = OCREngine()
+        self.ocr_worker = AmountWorker(self.ocr_engine, image_path)
+        self.ocr_worker.finished.connect(self.on_ocr_result)
+        self.ocr_worker.start()
+
+    def on_ocr_result(self, amount, extra):
+        self.show()
+        if isinstance(extra, str):
+            self.log(f"❌ OCR识别出错: {extra}")
+            self.amount_display.setText("❌ 识别出错")
+            QMessageBox.warning(self, "识别失败", f"OCR识别出错:\n{extra}")
+            return
+
+        all_amounts = extra.get("all_amounts", [])
+        results = extra.get("results", [])
+
+        if amount is not None:
+            self.current_amount = amount
+            self.amount_display.setText(f"¥ {amount:.2f}")
+            self.pay_btn.setEnabled(True)
+            self.log(f"✅ 识别金额: ¥{amount:.2f}")
+            texts = [r['text'] for r in results[:5]]
+            self.log(f"原始识别文本: {texts}")
+
+            # 如果识别到多个金额，提示用户
+            if len(all_amounts) > 1:
+                self.log(f"⚠️ 共识别到 {len(all_amounts)} 个金额: {all_amounts}")
+        else:
+            self.amount_display.setText("❌ 未识别到金额")
+            self.pay_btn.setEnabled(False)
+            self.log("未识别到有效金额数字")
+            texts = [r['text'] for r in results[:5]]
+            self.log(f"识别到的文本: {texts}")
+
+    def start_payment(self):
+        if self.current_amount is None:
+            return
+        self.pay_btn.setEnabled(False)
+        self.pay_btn.setText("⏳ 请扫描顾客付款码...")
+        self.log("等待扫码枪输入顾客付款码（60秒超时）...")
+        self._start_scan_listener()
+
+    def _start_scan_listener(self):
+        self.scan_worker = ScanWaitWorker(timeout=60)
+        self.scan_worker.code_received.connect(self.on_barcode_scanned)
+        self.scan_worker.timeout_triggered.connect(self.on_scan_timeout)
+        self.scan_worker.start()
+
+    def on_barcode_scanned(self, auth_code):
+        self.log(f"📱 收到付款码: {auth_code[:6]}******")
+        self._do_pay(auth_code)
+
+    def on_scan_timeout(self):
+        self.log("⏰ 扫码超时，请重试")
+        self.pay_btn.setText("💰 确认收款")
+        self.pay_btn.setEnabled(True)
+        QMessageBox.warning(self, "扫码超时", "等待顾客付款码超时，请重新操作")
+
+    def _do_pay(self, auth_code):
+        if self.allinpay_client is None:
+            self.allinpay_client = AllinpayClient()
+
+        req_sn = f"OCR{time.strftime('%Y%m%d%H%M%S')}{uuid.uuid4().hex[:8].upper()}"
+        self.current_req_sn = req_sn
+        trx_amt = int(round(self.current_amount * 100))
+        body = self.body_input.text() or "桌面收款"
+
+        self.log(f"💳 发起支付: 金额={trx_amt}分, 单号={req_sn}")
+
+        self.pay_worker = PayWorker(self.allinpay_client, trx_amt, req_sn, auth_code, body)
+        self.pay_worker.finished.connect(self.on_pay_result)
+        self.pay_worker.start()
+
+    def on_pay_result(self, result):
+        self.pay_btn.setText("💰 确认收款")
+        if "error" in result:
+            self.log(f"❌ 支付异常: {result['error']}")
+            QMessageBox.critical(self, "支付失败", f"调用异常:\n{result['error']}")
+            self.pay_btn.setEnabled(True)
+        elif result.get("retcode") == "SUCCESS":
+            trx_id = result.get("trxid", "N/A")
+            self.log(f"✅ 支付成功! 通联流水号: {trx_id}")
+            QMessageBox.information(self, "支付成功",
+                f"金额: ¥{self.current_amount:.2f}\n"
+                f"流水号: {trx_id}")
+            self.current_amount = None
+            self.amount_display.clear()
+        else:
+            retmsg = result.get("retmsg", "未知错误")
+            self.log(f"❌ 支付失败: {retmsg}")
+            QMessageBox.warning(self, "支付失败",
+                f"错误码: {result.get('retcode')}\n说明: {retmsg}")
+            self.pay_btn.setEnabled(True)
