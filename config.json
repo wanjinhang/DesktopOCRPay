@@ -25,5 +25,17 @@
     "prefix": "",
     "suffix": "\r",
     "timeout_seconds": 60
+  },
+  "monitor": {
+    "enabled": false,
+    "region": {
+      "x": 0,
+      "y": 0,
+      "width": 200,
+      "height": 60
+    },
+    "interval_ms": 1000,
+    "stable_count": 3,
+    "auto_pay": false
   }
 }

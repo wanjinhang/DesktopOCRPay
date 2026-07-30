@@ -3,19 +3,20 @@ from PyQt5.QtWidgets import (
     QPushButton, QLabel, QLineEdit, QTextEdit, QMessageBox,
     QFrame, QApplication
 )
-from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
-from PyQt5.QtGui import QFont, QPixmap, QIcon
+from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QRect
+from PyQt5.QtGui import QFont, QPixmap, QIcon, QScreen
 import os, time, uuid
 
 from core.ocr_engine import OCREngine
 from core.allinpay_client import AllinpayClient
 from core.payment_flow import ScanListener
+from utils.config import AppConfig
 from views.tray_manager import TrayManager
 
 
 class AmountWorker(QThread):
     """后台OCR工作线程"""
-    finished = pyqtSignal(object, object)  # (amount, results)
+    finished = pyqtSignal(object, object)  # (amount, extra)
 
     def __init__(self, ocr_engine, image_path):
         super().__init__()
@@ -70,30 +71,86 @@ class ScanWaitWorker(QThread):
         listener = ScanListener(timeout=self.timeout)
         listener.code_received.connect(self.code_received.emit)
         listener.timeout_signal.connect(self.timeout_triggered.emit)
-        listener.run()  # blocking
+        listener.run()
+
+
+class MonitorWorker(QThread):
+    """监控后台：定时截取固定区域+OCR"""
+    result_ready = pyqtSignal(object, object)  # (amount, extra)
+
+    def __init__(self, ocr_engine, region: tuple, interval_ms=1000):
+        """
+        :param region: (x, y, w, h)
+        """
+        super().__init__()
+        self.ocr_engine = ocr_engine
+        self.region = region
+        self.interval_ms = interval_ms
+        self._running = True
+
+    def run(self):
+        temp_dir = os.path.join(os.path.dirname(__file__), '..', 'temp')
+        os.makedirs(temp_dir, exist_ok=True)
+        capture_path = os.path.join(temp_dir, 'monitor.png')
+
+        while self._running:
+            try:
+                x, y, w, h = self.region
+                screen = QApplication.primaryScreen()
+                screenshot = screen.grabWindow(0, x, y, w, h)
+                screenshot.save(capture_path, 'PNG')
+
+                results = self.ocr_engine.recognize(capture_path)
+                amount = self.ocr_engine.extract_amount(results)
+                all_amounts = self.ocr_engine.extract_all_amounts(results)
+                self.result_ready.emit(amount, {"results": results, "all_amounts": all_amounts})
+            except Exception as e:
+                self.result_ready.emit(None, str(e))
+
+            # 间隔等待（可打断）
+            for _ in range(self.interval_ms // 200):
+                if not self._running:
+                    return
+                self.msleep(200)
+            if not self._running:
+                return
+
+    def stop(self):
+        self._running = False
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("桌面扫码收款助手")
-        self.setMinimumSize(480, 640)
+        self.setMinimumSize(520, 680)
         self.ocr_engine = None
         self.allinpay_client = None
         self.current_amount = None
         self.current_req_sn = None
+
+        # 监控状态
+        self.monitor_worker = None
+        self.monitor_region = None          # (x, y, w, h)
+        self._last_amount = None            # 上次识别的金额
+        self._stable_count = 0              # 连续命中相同金额的次数
+        self._required_stable = 3           # 需要连续几次才算稳定
+
         self.setup_ui()
+        self.load_monitor_config()
 
         # 系统托盘
         self.tray = TrayManager(self)
         self.tray.show()
 
+    # ── UI 搭建 ────────────────────────────────────────────
+
     def setup_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
-        layout.setSpacing(16)
-        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(12)
+        layout.setContentsMargins(20, 20, 20, 20)
 
         # 标题
         title = QLabel("💳 扫码收款助手")
@@ -101,14 +158,33 @@ class MainWindow(QMainWindow):
         title.setAlignment(Qt.AlignCenter)
         layout.addWidget(title)
 
-        # 截图按钮
-        self.capture_btn = QPushButton("📷 截图识别金额")
-        self.capture_btn.setMinimumHeight(48)
-        self.capture_btn.setFont(QFont("Microsoft YaHei", 14))
+        # ── 第一行：截图按钮 ──
+        self.capture_btn = QPushButton("📷 手动截图")
+        self.capture_btn.setMinimumHeight(40)
         self.capture_btn.clicked.connect(self.start_capture)
         layout.addWidget(self.capture_btn)
 
-        # 金额显示区域
+        # ── 第二行：监控区域配置 ──
+        monitor_row = QHBoxLayout()
+        self.config_region_btn = QPushButton("🎯 配置监控区域")
+        self.config_region_btn.setMinimumHeight(40)
+        self.config_region_btn.clicked.connect(self.configure_region)
+        monitor_row.addWidget(self.config_region_btn)
+
+        self.monitor_toggle_btn = QPushButton("▶ 开始监控")
+        self.monitor_toggle_btn.setMinimumHeight(40)
+        self.monitor_toggle_btn.setEnabled(False)
+        self.monitor_toggle_btn.clicked.connect(self.toggle_monitor)
+        monitor_row.addWidget(self.monitor_toggle_btn)
+        layout.addLayout(monitor_row)
+
+        # 区域信息显示
+        self.region_label = QLabel("监控区域: 未配置")
+        self.region_label.setFont(QFont("Microsoft YaHei", 9))
+        self.region_label.setStyleSheet("color: #888;")
+        layout.addWidget(self.region_label)
+
+        # ── 金额显示 ──
         layout.addWidget(QLabel("识别结果："))
         self.amount_display = QLineEdit()
         self.amount_display.setFont(QFont("Microsoft YaHei", 28, QFont.Bold))
@@ -131,27 +207,161 @@ class MainWindow(QMainWindow):
         self.pay_btn.clicked.connect(self.start_payment)
         layout.addWidget(self.pay_btn)
 
-        # 状态日志
+        # 运行日志
         layout.addWidget(QLabel("运行日志："))
         self.log_area = QTextEdit()
         self.log_area.setReadOnly(True)
-        self.log_area.setMaximumHeight(180)
+        self.log_area.setMaximumHeight(160)
         self.log_area.setFont(QFont("Consolas", 10))
         layout.addWidget(self.log_area)
 
-        # 重新识别
+        # 底部按钮行
+        bottom_row = QHBoxLayout()
         self.retry_btn = QPushButton("🔄 重新截图")
         self.retry_btn.clicked.connect(self.start_capture)
-        layout.addWidget(self.retry_btn)
+        bottom_row.addWidget(self.retry_btn)
 
-    def closeEvent(self, event):
-        """关闭按钮最小化到托盘"""
+        self.clear_btn = QPushButton("🧹 清空结果")
+        self.clear_btn.clicked.connect(self.clear_result)
+        bottom_row.addWidget(self.clear_btn)
+        layout.addLayout(bottom_row)
+
+    # ── 配置读取 ────────────────────────────────────────────
+
+    def load_monitor_config(self):
+        """从 config.json 加载已保存的监控区域"""
+        cfg = AppConfig()
+        region = cfg.get('monitor', 'region')
+        if region and region.get('width', 0) > 0 and region.get('height', 0) > 0:
+            x, y, w, h = region['x'], region['y'], region['width'], region['height']
+            self.monitor_region = (x, y, w, h)
+            self.region_label.setText(f"监控区域: ({x}, {y})  {w}×{h}")
+            self.monitor_toggle_btn.setEnabled(True)
+            self.log(f"已加载监控区域: ({x}, {y})  {w}×{h}")
+        else:
+            self.log("提示: 请先配置监控区域，或使用手动截图")
+
+        interval = cfg.get('monitor', 'interval_ms', default=1000)
+        stable = cfg.get('monitor', 'stable_count', default=3)
+        self._monitor_interval = interval
+        self._required_stable = stable
+
+    # ── 配置监控区域 ────────────────────────────────────────
+
+    def configure_region(self):
+        """打开选区覆盖层，选择固定监控区域"""
+        if self.monitor_worker and self.monitor_worker.isRunning():
+            self.toggle_monitor()  # 先停止监控
+
+        from views.capture_overlay import RegionSelector
         self.hide()
-        self.tray.show_message("扫码收款助手", "程序已最小化到系统托盘")
-        event.ignore()
+        QTimer.singleShot(300, lambda: self._do_configure_region())
 
-    def log(self, msg):
-        self.log_area.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+    def _do_configure_region(self):
+        from views.capture_overlay import RegionSelector
+
+        def on_region_selected(rect: QRect):
+            self.monitor_region = (rect.x(), rect.y(), rect.width(), rect.height())
+            self.region_label.setText(f"监控区域: ({rect.x()}, {rect.y()})  {rect.width()}×{rect.height()}")
+            self.monitor_toggle_btn.setEnabled(True)
+            self.log(f"✅ 监控区域已设置: ({rect.x()}, {rect.y()})  {rect.width()}×{rect.height()}")
+
+            # 保存到配置文件
+            cfg = AppConfig()
+            cfg.set('monitor', 'region', value={
+                'x': rect.x(), 'y': rect.y(),
+                'width': rect.width(), 'height': rect.height()
+            })
+            cfg.save()
+            self.log("配置已保存到 config.json")
+
+            self.show()
+
+        self.selector = RegionSelector(callback=on_region_selected)
+        self.selector.show()
+        self._check_selector()
+
+    def _check_selector(self):
+        if hasattr(self, 'selector') and self.selector.isVisible():
+            QTimer.singleShot(200, self._check_selector)
+        else:
+            self.show()
+
+    # ── 监控开关 ────────────────────────────────────────────
+
+    def toggle_monitor(self):
+        if self.monitor_worker and self.monitor_worker.isRunning():
+            self.stop_monitor()
+        else:
+            self.start_monitor()
+
+    def start_monitor(self):
+        if not self.monitor_region:
+            QMessageBox.warning(self, "提示", "请先配置监控区域")
+            return
+
+        if self.ocr_engine is None:
+            self.log("正在加载OCR引擎（首次加载较慢）...")
+            self.ocr_engine = OCREngine()
+
+        self._last_amount = None
+        self._stable_count = 0
+
+        self.monitor_worker = MonitorWorker(
+            self.ocr_engine, self.monitor_region, self._monitor_interval
+        )
+        self.monitor_worker.result_ready.connect(self.on_monitor_result)
+        self.monitor_worker.start()
+
+        self.monitor_toggle_btn.setText("⏹ 停止监控")
+        self.config_region_btn.setEnabled(False)
+        self.capture_btn.setEnabled(False)
+        self.log(f"🟢 开始监控区域 ({self.monitor_region[2]}×{self.monitor_region[3]})，间隔 {self._monitor_interval}ms")
+
+    def stop_monitor(self):
+        if self.monitor_worker:
+            self.monitor_worker.stop()
+            self.monitor_worker.wait(3000)
+            self.monitor_worker = None
+
+        self.monitor_toggle_btn.setText("▶ 开始监控")
+        self.config_region_btn.setEnabled(True)
+        self.capture_btn.setEnabled(True)
+        self.log("🔴 监控已停止")
+
+    def on_monitor_result(self, amount, extra):
+        """监控OCR结果回调——带稳定检测"""
+        if isinstance(extra, str):
+            # OCR出错，静默忽略（避免刷屏）
+            return
+
+        now = time.time()
+        results = extra.get("results", [])
+
+        if amount is not None and amount > 0:
+            # 稳定检测：必须连续N次识别到相同金额
+            if self._last_amount == amount:
+                self._stable_count += 1
+            else:
+                self._stable_count = 1
+                self._last_amount = amount
+
+            if self._stable_count >= self._required_stable:
+                # 稳定！触发
+                self._stable_count = 0  # 重置，避免重复触发
+                self.log(f"✅ 监控检测到金额: ¥{amount:.2f}（连续{self._required_stable}次稳定）")
+                self.current_amount = amount
+                self.amount_display.setText(f"¥ {amount:.2f}")
+                self.pay_btn.setEnabled(True)
+                texts = [r['text'] for r in results[:5]]
+                self.log(f"原始文本: {texts}")
+                # 检测到后自动停止监控
+                self.stop_monitor()
+        else:
+            # 没有金额，累计空次数
+            pass
+
+    # ── 手动截图 ────────────────────────────────────────────
 
     def start_capture(self):
         """启动截图选区"""
@@ -202,8 +412,6 @@ class MainWindow(QMainWindow):
             self.log(f"✅ 识别金额: ¥{amount:.2f}")
             texts = [r['text'] for r in results[:5]]
             self.log(f"原始识别文本: {texts}")
-
-            # 如果识别到多个金额，提示用户
             if len(all_amounts) > 1:
                 self.log(f"⚠️ 共识别到 {len(all_amounts)} 个金额: {all_amounts}")
         else:
@@ -212,6 +420,8 @@ class MainWindow(QMainWindow):
             self.log("未识别到有效金额数字")
             texts = [r['text'] for r in results[:5]]
             self.log(f"识别到的文本: {texts}")
+
+    # ── 支付流程 ────────────────────────────────────────────
 
     def start_payment(self):
         if self.current_amount is None:
@@ -264,11 +474,30 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "支付成功",
                 f"金额: ¥{self.current_amount:.2f}\n"
                 f"流水号: {trx_id}")
-            self.current_amount = None
-            self.amount_display.clear()
+            self.clear_result()
         else:
             retmsg = result.get("retmsg", "未知错误")
             self.log(f"❌ 支付失败: {retmsg}")
             QMessageBox.warning(self, "支付失败",
                 f"错误码: {result.get('retcode')}\n说明: {retmsg}")
             self.pay_btn.setEnabled(True)
+
+    # ── 工具 ────────────────────────────────────────────────
+
+    def clear_result(self):
+        self.current_amount = None
+        self.current_req_sn = None
+        self.amount_display.clear()
+        self.pay_btn.setEnabled(False)
+        self.pay_btn.setText("💰 确认收款")
+
+    def log(self, msg):
+        self.log_area.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+    def closeEvent(self, event):
+        """关闭按钮最小化到托盘"""
+        if self.monitor_worker and self.monitor_worker.isRunning():
+            self.stop_monitor()
+        self.hide()
+        self.tray.show_message("扫码收款助手", "程序已最小化到系统托盘")
+        event.ignore()
