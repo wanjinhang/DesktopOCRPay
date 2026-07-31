@@ -1,54 +1,60 @@
-from PyQt5.QtCore import QThread, pyqtSignal
-from pynput import keyboard
+# -*- coding: utf-8 -*-
+"""扫码枪输入监听（pynput 全局键盘钩子）。
+
+扫码枪通常模拟键盘输入：一串字符 + Enter 结尾。
+注意：监听逻辑内联在 QThread（QWaitWorker）中，直接用 QThread 自身的
+pyqtSignal 回传——不要再造非 QObject 的中间层（pyqtSignal 只在 QObject
+子类中可用，否则 connect 会抛 TypeError 导致监听静默失效）。
+"""
 import time
 
+from PyQt5.QtCore import QThread, pyqtSignal
+from pynput import keyboard
 
-class ScanListener:
-    """
-    扫码枪输入监听器（全局键盘钩子）
-    扫码枪通常模拟键盘输入，以 Enter/回车 结尾
-    """
+
+class ScanWaitWorker(QThread):
+    """后台扫码监听线程（pynput 全局键盘钩子，Enter 结尾）"""
 
     code_received = pyqtSignal(str)
-    timeout_signal = pyqtSignal()
+    timeout_triggered = pyqtSignal()
 
     def __init__(self, timeout=60):
+        super().__init__()
         self.timeout = timeout
-        self._buffer = ""
-        self._running = True
 
     def run(self):
-        """启动监听（阻塞，需在独立线程中运行）"""
-        self._start_time = time.time()
+        """阻塞运行；扫码成功/超时/ESC 时退出"""
+        buffer = []
+        start_time = time.time()
+        done = {"flag": False}
 
         def on_press(key):
-            if not self._running:
+            if done["flag"]:
                 return False
-
-            if time.time() - self._start_time > self.timeout:
-                self._running = False
-                self.timeout_signal.emit()
-                return False
-
             try:
                 if hasattr(key, 'char') and key.char is not None:
-                    self._buffer += key.char
+                    buffer.append(key.char)
                 elif key == keyboard.Key.enter:
-                    if self._buffer:
-                        code = self._buffer.strip()
-                        if code:
-                            self._buffer = ""
-                            self.code_received.emit(code)
-                            self._running = False
-                            return False
+                    code = ''.join(buffer).strip()
+                    if code:
+                        done["flag"] = True
+                        self.code_received.emit(code)
+                        return False
                 elif key == keyboard.Key.backspace:
-                    self._buffer = self._buffer[:-1]
+                    if buffer:
+                        buffer.pop()
                 elif key == keyboard.Key.esc:
-                    self._buffer = ""
-                    self._running = False
+                    done["flag"] = True
                     return False
             except Exception:
                 pass
 
         with keyboard.Listener(on_press=on_press) as listener:
-            listener.join()
+            # 主循环：监听 + 独立超时检查（即使没有任何按键也会触发超时）
+            while listener.running and not done["flag"]:
+                if time.time() - start_time > self.timeout:
+                    done["flag"] = True
+                    self.timeout_triggered.emit()
+                    break
+                time.sleep(0.2)
+            listener.stop()

@@ -8,7 +8,7 @@ from PyQt5.QtGui import QFont, QPixmap, QIcon, QScreen
 import os, time, uuid
 
 from core.allinpay_client import AllinpayClient
-from core.payment_flow import ScanListener
+from core.payment_flow import ScanWaitWorker
 from utils.config import AppConfig
 from views.tray_manager import TrayManager
 
@@ -36,22 +36,6 @@ class PayWorker(QThread):
             self.finished.emit(result)
         except Exception as e:
             self.finished.emit({"error": str(e)})
-
-
-class ScanWaitWorker(QThread):
-    """后台扫码监听线程"""
-    code_received = pyqtSignal(str)
-    timeout_triggered = pyqtSignal()
-
-    def __init__(self, timeout=60):
-        super().__init__()
-        self.timeout = timeout
-
-    def run(self):
-        listener = ScanListener(timeout=self.timeout)
-        listener.code_received.connect(self.code_received.emit)
-        listener.timeout_signal.connect(self.timeout_triggered.emit)
-        listener.run()
 
 
 class MainWindow(QMainWindow):
