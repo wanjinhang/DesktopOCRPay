@@ -7,30 +7,10 @@ from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal, QRect
 from PyQt5.QtGui import QFont, QPixmap, QIcon, QScreen
 import os, time, uuid
 
-from core.ocr_engine import OCREngine
 from core.allinpay_client import AllinpayClient
 from core.payment_flow import ScanListener
 from utils.config import AppConfig
 from views.tray_manager import TrayManager
-
-
-class AmountWorker(QThread):
-    """后台OCR工作线程"""
-    finished = pyqtSignal(object, object)  # (amount, extra)
-
-    def __init__(self, ocr_engine, image_path):
-        super().__init__()
-        self.ocr_engine = ocr_engine
-        self.image_path = image_path
-
-    def run(self):
-        try:
-            results = self.ocr_engine.recognize(self.image_path)
-            amount = self.ocr_engine.extract_amount(results)
-            all_amounts = self.ocr_engine.extract_all_amounts(results)
-            self.finished.emit(amount, {"results": results, "all_amounts": all_amounts})
-        except Exception as e:
-            self.finished.emit(None, str(e))
 
 
 class PayWorker(QThread):
@@ -74,42 +54,23 @@ class ScanWaitWorker(QThread):
         listener.run()
 
 
-class MonitorWorker(QThread):
-    """监控OCR工作线程（只做OCR，截图由主线程QTimer完成）
-
-    注意：QScreen.grabWindow() 是Qt GUI操作，必须在主线程调用；
-    在子线程中调用会返回 0x0 空图（已实证），导致识别不到金额。
-    """
-
-    result_ready = pyqtSignal(object, object)  # (amount, extra)
-
-    def __init__(self, ocr_engine, image_path):
-        super().__init__()
-        self.ocr_engine = ocr_engine
-        self.image_path = image_path
-
-    def run(self):
-        try:
-            results = self.ocr_engine.recognize(self.image_path)
-            amount = self.ocr_engine.extract_amount(results)
-            all_amounts = self.ocr_engine.extract_all_amounts(results)
-            self.result_ready.emit(amount, {"results": results, "all_amounts": all_amounts})
-        except Exception as e:
-            self.result_ready.emit(None, str(e))
-
-
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("桌面扫码收款助手")
         self.setMinimumSize(520, 680)
-        self.ocr_engine = None
         self.allinpay_client = None
         self.current_amount = None
         self.current_req_sn = None
 
+        # OCR 服务（常驻线程，引擎线程亲和——避免跨线程调用崩溃）
+        from core.ocr_service import OcrService
+        self.ocr_service = OcrService.instance()
+        if not self.ocr_service.isRunning():
+            self.ocr_service.result_ready.connect(self._on_ocr_result)
+            self.ocr_service.start()
+
         # 监控状态
-        self.monitor_worker = None
         self.monitor_region = None          # (x, y, w, h)
         self._monitor_timer = None          # 主线程截图定时器
         self._monitor_busy = False          # OCR进行中标记
@@ -123,6 +84,26 @@ class MainWindow(QMainWindow):
         # 系统托盘
         self.tray = TrayManager(self)
         self.tray.show()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 首次显示后延迟检查自动监控（让窗口先渲染，OCR引擎在后台线程加载）
+        if not hasattr(self, '_auto_start_checked'):
+            self._auto_start_checked = True
+            QTimer.singleShot(800, self._auto_start_monitor)
+
+    def _auto_start_monitor(self):
+        """启动后按配置自动开启监控"""
+        cfg = AppConfig()
+        enabled = cfg.get('monitor', 'enabled', default=False)
+        if not enabled:
+            self.log("提示: 自动监控未开启（config.json → monitor.enabled）")
+            return
+        if not self.monitor_region:
+            self.log("⚠️ 已开启自动监控，但未配置监控区域")
+            return
+        self.log("🚀 自动开启监控...")
+        self.start_monitor()
 
     # ── UI 搭建 ────────────────────────────────────────────
 
@@ -299,9 +280,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "请先配置监控区域")
             return
 
-        if self.ocr_engine is None:
-            self.log("正在加载OCR引擎（首次加载较慢）...")
-            self.ocr_engine = OCREngine()
+        if not self.ocr_service.isRunning():
+            self.log("⚠️ OCR服务未就绪，无法开始监控")
+            return
 
         self._last_amount = None
         self._stable_count = 0
@@ -338,9 +319,9 @@ class MainWindow(QMainWindow):
             capture_path = os.path.join(temp_dir, 'monitor.png')
             screenshot.save(capture_path, 'PNG')
 
-            self.monitor_worker = MonitorWorker(self.ocr_engine, capture_path)
-            self.monitor_worker.result_ready.connect(self.on_monitor_result)
-            self.monitor_worker.start()
+            if not self.ocr_service.submit(capture_path):
+                self._monitor_busy = False
+                self.log("⚠️ OCR服务未就绪")
         except Exception as e:
             self.log(f"⚠️ 监控截图异常: {e}")
             self._monitor_busy = False
@@ -349,10 +330,7 @@ class MainWindow(QMainWindow):
         if self._monitor_timer:
             self._monitor_timer.stop()
             self._monitor_timer = None
-        if self.monitor_worker:
-            self.monitor_worker.wait(3000)
-            self.monitor_worker = None
-
+        # 等待上一次OCR结束（服务内部队列串行，这里保险等待）
         self._monitor_busy = False
         self.monitor_toggle_btn.setText("▶ 开始监控")
         self.config_region_btn.setEnabled(True)
@@ -428,12 +406,28 @@ class MainWindow(QMainWindow):
             self.show()
 
     def process_ocr(self, image_path):
-        if self.ocr_engine is None:
-            self.log("正在加载OCR引擎（首次加载较慢）...")
-            self.ocr_engine = OCREngine()
-        self.ocr_worker = AmountWorker(self.ocr_engine, image_path)
-        self.ocr_worker.finished.connect(self.on_ocr_result)
-        self.ocr_worker.start()
+        """手动截图：提交OCR服务（引擎在服务线程内加载）"""
+        if not self.ocr_service.isRunning():
+            self.log("⚠️ OCR服务未运行，请稍候重试")
+            return
+        self.log("开始OCR识别...")
+        self.ocr_service.submit(image_path)
+
+    def _on_ocr_result(self, image_path, extra):
+        """OCR服务统一结果回调——按图片来源分流"""
+        if isinstance(image_path, str) and 'monitor' in image_path:
+            # 监控截图
+            self._monitor_busy = False
+            if isinstance(extra, dict):
+                self.on_monitor_result(extra.get("amount"), extra)
+            else:
+                self.on_monitor_result(None, extra)
+        else:
+            # 手动截图（image_path 为 capture.png 或 None=引擎初始化失败）
+            if isinstance(extra, dict):
+                self.on_ocr_result(extra.get("amount"), extra)
+            else:
+                self.on_ocr_result(None, str(extra))
 
     def on_ocr_result(self, amount, extra):
         self.show()

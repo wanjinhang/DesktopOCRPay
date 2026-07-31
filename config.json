@@ -45,10 +45,10 @@
   "monitor": {
     "enabled": false,
     "region": {
-      "x": 1297,
-      "y": 495,
-      "width": 68,
-      "height": 36
+      "x": 1750,
+      "y": 844,
+      "width": 81,
+      "height": 48
     },
     "interval_ms": 1000,
     "stable_count": 3,

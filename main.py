@@ -1,5 +1,8 @@
 import sys
 import os
+import time
+import faulthandler
+import traceback
 
 # ── 修复PYTHONPATH污染 ──────────────────────────────────────
 # 某些环境（如Hermes终端）会把其他venv的site-packages注入PYTHONPATH，
@@ -27,6 +30,23 @@ def _clean_syspath():
 
 _clean_syspath()
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+
+# ── 崩溃日志兜底 ────────────────────────────────────────────
+# 任何未捕获异常/原生崩溃都写入 logs/crash.log，避免"闪退无痕"。
+_log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+os.makedirs(_log_dir, exist_ok=True)
+_crash_log = os.path.join(_log_dir, 'crash.log')
+faulthandler.enable(open(_crash_log, 'a'))
+
+
+def _excepthook(exc_type, exc_value, exc_tb):
+    with open(_crash_log, 'a', encoding='utf-8') as f:
+        f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] 未捕获异常:\n")
+        traceback.print_exception(exc_type, exc_value, exc_tb, file=f)
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _excepthook
 
 from PyQt5.QtWidgets import QApplication, QMessageBox
 from utils.config import AppConfig
