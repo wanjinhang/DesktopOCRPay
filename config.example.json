@@ -4,12 +4,12 @@
     "version": "1.0.0"
   },
   "allinpay": {
-    "org_id": "66024104816018P",
-    "cus_id": "66024104816018P",
-    "app_id": "00010855",
-    "sm4_key": "F9B3FC80C254A7015E40197CB721CBA2",
+    "org_id": "YOUR_CUS_ID",
+    "cus_id": "YOUR_CUS_ID",
+    "app_id": "YOUR_APP_ID",
+    "sm4_key": "YOUR_SM4_KEY",
     "sign_type": "MD5",
-    "md5_key": "66024104816018P",
+    "md5_key": "YOUR_MD5_KEY",
     "pri_key": "",
     "pub_key": "",
     "environment": "sandbox",
@@ -45,16 +45,13 @@
   "monitor": {
     "enabled": false,
     "region": {
-      "x": 1758,
-      "y": 845,
-      "width": 69,
-      "height": 47
+      "x": 0,
+      "y": 0,
+      "width": 200,
+      "height": 60
     },
     "interval_ms": 1000,
     "stable_count": 3,
     "auto_pay": false
-  },
-  "test": {
-    "tmp": "v"
   }
 }

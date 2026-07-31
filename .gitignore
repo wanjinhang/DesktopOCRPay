@@ -26,3 +26,7 @@ logs/
 .DS_Store
 Thumbs.db
 .hermes/
+
+# Secrets & runtime data (do NOT commit real credentials)
+config.json
+data/
