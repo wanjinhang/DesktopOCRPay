@@ -61,6 +61,8 @@ class MainWindow(QMainWindow):
         self._last_amount = None            # 上次识别的金额
         self._stable_count = 0              # 连续命中相同金额的次数
         self._required_stable = 3           # 需要连续几次才算稳定
+        self._paying = False                # 是否正在收款流程（防重复触发）
+        self._last_processed_amount = None  # 上次已触发收款的金额（金额变化才重新触发）
 
         self.setup_ui()
         self.load_monitor_config()
@@ -271,6 +273,8 @@ class MainWindow(QMainWindow):
         self._last_amount = None
         self._stable_count = 0
         self._monitor_busy = False
+        self._paying = False
+        self._last_processed_amount = None
 
         # 主线程定时截图 → 触发子线程OCR（截图不能在子线程执行）
         self._monitor_timer = QTimer(self)
@@ -330,7 +334,7 @@ class MainWindow(QMainWindow):
         return abs(a - b) <= tol + 1e-9
 
     def on_monitor_result(self, amount, extra):
-        """监控OCR结果回调——带容差稳定检测"""
+        """监控OCR结果回调——持续监控 + 容差稳定检测 + 防重复触发"""
         # 复位busy标记（在收到结果时）
         self._monitor_busy = False
 
@@ -340,29 +344,43 @@ class MainWindow(QMainWindow):
 
         results = extra.get("results", [])
 
-        if amount is not None and amount > 0:
-            # 稳定检测：连续N次识别到相同金额（容差≤0.01元）
-            if self._last_amount is not None and self._same_amount(self._last_amount, amount):
-                self._stable_count += 1
-            else:
-                self._stable_count = 1
-                self._last_amount = amount
+        if amount is None or amount <= 0:
+            # 金额消失：重置状态，下一笔交易可重新触发
+            if self._last_amount is not None or self._stable_count != 0:
+                self.log("👀 区域金额消失，等待下一笔...")
+            self._last_amount = None
+            self._stable_count = 0
+            self._last_processed_amount = None
+            return
 
-            if self._stable_count >= self._required_stable:
-                # 稳定！触发
-                self._stable_count = 0  # 重置，避免重复触发
-                self.log(f"✅ 监控检测到金额: ¥{amount:.2f}（连续{self._required_stable}次稳定）")
-                self.current_amount = amount
-                self.amount_display.setText(f"¥ {amount:.2f}")
-                self.pay_btn.setEnabled(True)
-                texts = [r['text'] for r in results[:5]]
-                self.log(f"原始文本: {texts}")
-                # 检测到后自动停止监控并进入扫码支付（共识决策）
-                self.stop_monitor()
-                self.start_payment()
+        # 稳定检测：连续N次识别到相同金额（容差≤0.01元）
+        if self._last_amount is not None and self._same_amount(self._last_amount, amount):
+            self._stable_count += 1
         else:
-            # 没有金额：保持last_amount/计数不变，等待下一轮
-            pass
+            self._stable_count = 1
+            self._last_amount = amount
+
+        if self._stable_count < self._required_stable:
+            return  # 未达稳定阈值，继续监控
+
+        # 稳定！判断是否触发收款（防重复：同金额只触发一次）
+        self._stable_count = 0  # 重置计数
+        already_processed = (self._last_processed_amount is not None
+                             and self._same_amount(self._last_processed_amount, amount))
+        if already_processed or self._paying:
+            return  # 同金额已处理过 / 正在收款中 → 不重复触发
+
+        # 触发收款（监控继续运行，不停止）
+        self._last_processed_amount = amount
+        self._paying = True
+        self.log(f"✅ 监控检测到金额: ¥{amount:.2f}（连续{self._required_stable}次稳定）")
+        self.current_amount = amount
+        self.amount_display.setText(f"¥ {amount:.2f}")
+        self.pay_btn.setEnabled(True)
+        texts = [r['text'] for r in results[:5]]
+        self.log(f"原始文本: {texts}")
+        # 进入扫码支付（不再 stop_monitor，监控持续运行）
+        self.start_payment()
 
     # ── 手动截图 ────────────────────────────────────────────
 
@@ -463,6 +481,7 @@ class MainWindow(QMainWindow):
 
     def on_scan_timeout(self):
         self.log("⏰ 扫码超时，请重试")
+        self._paying = False  # 恢复监控可再次触发（金额变化时）
         self.pay_btn.setText("💰 确认收款")
         self.pay_btn.setEnabled(True)
         QMessageBox.warning(self, "扫码超时", "等待顾客付款码超时，请重新操作")
@@ -487,6 +506,7 @@ class MainWindow(QMainWindow):
         if "error" in result:
             self.log(f"❌ 支付异常: {result['error']}")
             QMessageBox.critical(self, "支付失败", f"调用异常:\n{result['error']}")
+            self._paying = False
             self.pay_btn.setEnabled(True)
         elif result.get("retcode") == "SUCCESS":
             trx_id = result.get("trxid", "N/A")
@@ -541,6 +561,7 @@ class MainWindow(QMainWindow):
                         self.log("🖨️ 小票已打印")
                 except Exception:
                     self.log("⚠️ 小票打印失败")
+            self._paying = False  # 支付结束，监控可继续触发新金额
             self.clear_result()
         else:
             retmsg = result.get("retmsg", "未知错误")
@@ -555,6 +576,7 @@ class MainWindow(QMainWindow):
                     VoiceBroadcast.speak("收款失败")
                 except Exception:
                     pass
+            self._paying = False  # 支付结束，监控可继续触发新金额
             self.pay_btn.setEnabled(True)
 
     # ── 交易记录 ────────────────────────────────────────────
