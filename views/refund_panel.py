@@ -26,9 +26,17 @@ class RefundWorker(QThread):
         try:
             client = AllinpayClient()
             if self.is_cancel:
-                result = client.cancel_order(self.req_sn, self.old_req_sn, self.amount)
+                result = client.cancel_order(
+                    req_sn=self.req_sn,
+                    old_req_sn=self.old_req_sn,
+                    trx_amt=self.amount
+                )
             else:
-                result = client.refund_order(self.req_sn, self.old_req_sn, self.amount)
+                result = client.refund_order(
+                    req_sn=self.req_sn,
+                    old_req_sn=self.old_req_sn,
+                    refund_amt=self.amount
+                )
             self.finished.emit(result)
         except Exception as e:
             self.finished.emit({"error": str(e)})

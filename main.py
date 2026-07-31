@@ -1,5 +1,31 @@
 import sys
 import os
+
+# ── 修复PYTHONPATH污染 ──────────────────────────────────────
+# 某些环境（如Hermes终端）会把其他venv的site-packages注入PYTHONPATH，
+# 导致本项目venv加载到错误版本的依赖（如protobuf 6.x 与 paddle 2.6 不兼容）。
+# 启动时主动清理：只保留当前venv与系统路径。
+def _clean_syspath():
+    venv_site = os.path.join(sys.prefix, 'Lib', 'site-packages').replace('\\', '/').lower()
+    kept = []
+    for p in sys.path:
+        if not p:
+            kept.append(p)
+            continue
+        p_norm = p.replace('\\', '/').lower()
+        # 保留: 空路径、当前venv的site-packages、项目根目录、标准库
+        if (p_norm == venv_site
+                or 'python311' in p_norm or 'cpython' in p_norm
+                or 'win32' in p_norm
+                or p_norm.endswith('/venv')
+                or 'desktopocrpay' in p_norm
+                or 'site-packages' not in p_norm):
+            kept.append(p)
+        # 其他venv的site-packages（如 hermes-agent）一律丢弃
+    sys.path[:] = kept
+
+
+_clean_syspath()
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 from PyQt5.QtWidgets import QApplication, QMessageBox

@@ -4,16 +4,16 @@
     "version": "1.0.0"
   },
   "allinpay": {
-    "org_id": "YOUR_ORG_ID",
-    "cus_id": "YOUR_CUS_ID",
-    "app_id": "YOUR_APP_ID",
-    "sm4_key": "YOUR_SM4_KEY",
-    "sign_type": "YOUR_SIGN_TYPE",
-    "md5_key": "YOUR_MD5_KEY",
-    "pri_key": "YOUR_PRI_KEY",
-    "pub_key": "YOUR_PUB_KEY",
+    "org_id": "66024104816018P",
+    "cus_id": "66024104816018P",
+    "app_id": "00010855",
+    "sm4_key": "F9B3FC80C254A7015E40197CB721CBA2",
+    "sign_type": "MD5",
+    "md5_key": "66024104816018P",
+    "pri_key": "",
+    "pub_key": "",
     "environment": "sandbox",
-    "api_base_url": "https://sandbox.allinpay.com/api"
+    "api_base_url": ""
   },
   "ocr": {
     "lang": "ch",
