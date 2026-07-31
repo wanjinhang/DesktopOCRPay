@@ -48,31 +48,56 @@ class OCREngine:
     @staticmethod
     def extract_amount(results: list[dict]) -> float | None:
         """
-        从识别结果中提取金额数字
-        匹配优先级：
-        1. ¥/￥ 符号 + 数字（如 ¥100.00）
-        2. 数字 + 元（如 100.00元）
-        3. 纯数字（取最大的）
+        从识别结果中提取金额数字（三层策略，共识确认）
+        1. 高置信：关键词(金额/合计/总计/应收等) + 数字，或 ¥/￥符号、元后缀
+        2. 中置信：两位小数纯数字（xxx.xx）
+        3. 兜底：纯数字（整数），取区域内最大数字（金额通常是最大）
+        整数按元处理（123 → 123.0）
         """
-        amount_patterns = [
-            r'[¥￥]\s*(\d{1,8}(?:,\d{3})*\.\d{2})',
-            r'(\d{1,8}(?:,\d{3})*\.\d{2})\s*元',
-            r'[¥￥]\s*(\d{1,10}(?:,\d{3})*)',
+        if not results:
+            return None
+
+        # ── 第一层：高置信（关键词 + 符号 + 单位）──
+        high_patterns = [
+            # 关键词 + 数字（金额：123.00 / 合计 123 / 应收123.5）
+            r'(?:金额|合计|总计|应收|应付|实收|收款|消费|应付|小计|总计)[:：]?\s*[¥￥]?\s*(\d{1,10}(?:,\d{3})*(?:\.\d{1,2})?)',
+            # ¥/￥ 符号 + 数字
+            r'[¥￥]\s*(\d{1,10}(?:,\d{3})*(?:\.\d{1,2})?)',
+            # 数字 + 元
+            r'(\d{1,10}(?:,\d{3})*\.\d{2})\s*元',
             r'(\d{1,10}(?:,\d{3})*)\s*元',
         ]
-
-        results_sorted = sorted(results, key=lambda x: x['confidence'], reverse=True)
-
-        for r in results_sorted:
-            text = r['text']
-            for pattern in amount_patterns:
-                match = re.search(pattern, text)
-                if match:
-                    amount_str = match.group(1).replace(',', '')
+        for r in sorted(results, key=lambda x: x['confidence'], reverse=True):
+            for pattern in high_patterns:
+                m = re.search(pattern, r['text'])
+                if m:
                     try:
-                        return float(amount_str)
+                        return float(m.group(1).replace(',', ''))
                     except ValueError:
                         continue
+
+        # ── 第二层：两位小数纯数字（xxx.xx）──
+        for r in sorted(results, key=lambda x: x['confidence'], reverse=True):
+            m = re.search(r'(\d{1,10}(?:,\d{3})*\.\d{2})', r['text'])
+            if m:
+                try:
+                    return float(m.group(1).replace(',', ''))
+                except ValueError:
+                    continue
+
+        # ── 第三层：纯数字兜底，取最大 ──
+        candidates = []
+        for r in results:
+            for m in re.findall(r'\d{1,10}(?:,\d{3})*', r['text']):
+                try:
+                    v = float(m.replace(',', ''))
+                    if 0 < v < 99999999:
+                        candidates.append(v)
+                except ValueError:
+                    continue
+        if candidates:
+            return max(candidates)
+
         return None
 
     @staticmethod

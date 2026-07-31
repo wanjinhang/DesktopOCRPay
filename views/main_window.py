@@ -75,48 +75,27 @@ class ScanWaitWorker(QThread):
 
 
 class MonitorWorker(QThread):
-    """监控后台：定时截取固定区域+OCR"""
+    """监控OCR工作线程（只做OCR，截图由主线程QTimer完成）
+
+    注意：QScreen.grabWindow() 是Qt GUI操作，必须在主线程调用；
+    在子线程中调用会返回 0x0 空图（已实证），导致识别不到金额。
+    """
+
     result_ready = pyqtSignal(object, object)  # (amount, extra)
 
-    def __init__(self, ocr_engine, region: tuple, interval_ms=1000):
-        """
-        :param region: (x, y, w, h)
-        """
+    def __init__(self, ocr_engine, image_path):
         super().__init__()
         self.ocr_engine = ocr_engine
-        self.region = region
-        self.interval_ms = interval_ms
-        self._running = True
+        self.image_path = image_path
 
     def run(self):
-        temp_dir = os.path.join(os.path.dirname(__file__), '..', 'temp')
-        os.makedirs(temp_dir, exist_ok=True)
-        capture_path = os.path.join(temp_dir, 'monitor.png')
-
-        while self._running:
-            try:
-                x, y, w, h = self.region
-                screen = QApplication.primaryScreen()
-                screenshot = screen.grabWindow(0, x, y, w, h)
-                screenshot.save(capture_path, 'PNG')
-
-                results = self.ocr_engine.recognize(capture_path)
-                amount = self.ocr_engine.extract_amount(results)
-                all_amounts = self.ocr_engine.extract_all_amounts(results)
-                self.result_ready.emit(amount, {"results": results, "all_amounts": all_amounts})
-            except Exception as e:
-                self.result_ready.emit(None, str(e))
-
-            # 间隔等待（可打断）
-            for _ in range(self.interval_ms // 200):
-                if not self._running:
-                    return
-                self.msleep(200)
-            if not self._running:
-                return
-
-    def stop(self):
-        self._running = False
+        try:
+            results = self.ocr_engine.recognize(self.image_path)
+            amount = self.ocr_engine.extract_amount(results)
+            all_amounts = self.ocr_engine.extract_all_amounts(results)
+            self.result_ready.emit(amount, {"results": results, "all_amounts": all_amounts})
+        except Exception as e:
+            self.result_ready.emit(None, str(e))
 
 
 class MainWindow(QMainWindow):
@@ -132,6 +111,8 @@ class MainWindow(QMainWindow):
         # 监控状态
         self.monitor_worker = None
         self.monitor_region = None          # (x, y, w, h)
+        self._monitor_timer = None          # 主线程截图定时器
+        self._monitor_busy = False          # OCR进行中标记
         self._last_amount = None            # 上次识别的金额
         self._stable_count = 0              # 连续命中相同金额的次数
         self._required_stable = 3           # 需要连续几次才算稳定
@@ -267,7 +248,7 @@ class MainWindow(QMainWindow):
 
     def configure_region(self):
         """打开选区覆盖层，选择固定监控区域"""
-        if self.monitor_worker and self.monitor_worker.isRunning():
+        if self._monitor_timer is not None and self._monitor_timer.isActive():
             self.toggle_monitor()  # 先停止监控
 
         from views.capture_overlay import RegionSelector
@@ -307,7 +288,8 @@ class MainWindow(QMainWindow):
     # ── 监控开关 ────────────────────────────────────────────
 
     def toggle_monitor(self):
-        if self.monitor_worker and self.monitor_worker.isRunning():
+        # 监控运行状态由 timer 决定（worker 每次OCR结束即退出）
+        if self._monitor_timer is not None and self._monitor_timer.isActive():
             self.stop_monitor()
         else:
             self.start_monitor()
@@ -323,41 +305,82 @@ class MainWindow(QMainWindow):
 
         self._last_amount = None
         self._stable_count = 0
+        self._monitor_busy = False
 
-        self.monitor_worker = MonitorWorker(
-            self.ocr_engine, self.monitor_region, self._monitor_interval
-        )
-        self.monitor_worker.result_ready.connect(self.on_monitor_result)
-        self.monitor_worker.start()
+        # 主线程定时截图 → 触发子线程OCR（截图不能在子线程执行）
+        self._monitor_timer = QTimer(self)
+        self._monitor_timer.timeout.connect(self._monitor_tick)
+        self._monitor_timer.start(self._monitor_interval)
 
         self.monitor_toggle_btn.setText("⏹ 停止监控")
         self.config_region_btn.setEnabled(False)
         self.capture_btn.setEnabled(False)
         self.log(f"🟢 开始监控区域 ({self.monitor_region[2]}×{self.monitor_region[3]})，间隔 {self._monitor_interval}ms")
 
+    def _monitor_tick(self):
+        """主线程截图 + 触发OCR（定时器回调，运行在主线程）"""
+        if self._monitor_busy:
+            return  # 上一次OCR未完成，跳过本轮
+        if not self.monitor_region:
+            return
+
+        self._monitor_busy = True
+        try:
+            x, y, w, h = self.monitor_region
+            screen = QApplication.primaryScreen()
+            screenshot = screen.grabWindow(0, x, y, w, h)
+            if screenshot.isNull():
+                self._monitor_busy = False
+                return
+
+            temp_dir = os.path.join(os.path.dirname(__file__), '..', 'temp')
+            os.makedirs(temp_dir, exist_ok=True)
+            capture_path = os.path.join(temp_dir, 'monitor.png')
+            screenshot.save(capture_path, 'PNG')
+
+            self.monitor_worker = MonitorWorker(self.ocr_engine, capture_path)
+            self.monitor_worker.result_ready.connect(self.on_monitor_result)
+            self.monitor_worker.start()
+        except Exception as e:
+            self.log(f"⚠️ 监控截图异常: {e}")
+            self._monitor_busy = False
+
     def stop_monitor(self):
+        if self._monitor_timer:
+            self._monitor_timer.stop()
+            self._monitor_timer = None
         if self.monitor_worker:
-            self.monitor_worker.stop()
             self.monitor_worker.wait(3000)
             self.monitor_worker = None
 
+        self._monitor_busy = False
         self.monitor_toggle_btn.setText("▶ 开始监控")
         self.config_region_btn.setEnabled(True)
         self.capture_btn.setEnabled(True)
         self.log("🔴 监控已停止")
 
+    @staticmethod
+    def _same_amount(a, b, tol=0.01):
+        """容差判断：差值≤tol视为相同金额（OCR抖动容忍）"""
+        if a is None or b is None:
+            return a == b
+        # 加 epsilon 抵消 IEEE754 浮点误差（如 123.01-123.0=0.0100000000000051）
+        return abs(a - b) <= tol + 1e-9
+
     def on_monitor_result(self, amount, extra):
-        """监控OCR结果回调——带稳定检测"""
+        """监控OCR结果回调——带容差稳定检测"""
+        # 复位busy标记（在收到结果时）
+        self._monitor_busy = False
+
         if isinstance(extra, str):
             # OCR出错，静默忽略（避免刷屏）
             return
 
-        now = time.time()
         results = extra.get("results", [])
 
         if amount is not None and amount > 0:
-            # 稳定检测：必须连续N次识别到相同金额
-            if self._last_amount == amount:
+            # 稳定检测：连续N次识别到相同金额（容差≤0.01元）
+            if self._last_amount is not None and self._same_amount(self._last_amount, amount):
                 self._stable_count += 1
             else:
                 self._stable_count = 1
@@ -372,10 +395,11 @@ class MainWindow(QMainWindow):
                 self.pay_btn.setEnabled(True)
                 texts = [r['text'] for r in results[:5]]
                 self.log(f"原始文本: {texts}")
-                # 检测到后自动停止监控
+                # 检测到后自动停止监控并进入扫码支付（共识决策）
                 self.stop_monitor()
+                self.start_payment()
         else:
-            # 没有金额，累计空次数
+            # 没有金额：保持last_amount/计数不变，等待下一轮
             pass
 
     # ── 手动截图 ────────────────────────────────────────────
@@ -589,7 +613,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """关闭按钮最小化到托盘"""
-        if self.monitor_worker and self.monitor_worker.isRunning():
+        if self._monitor_timer is not None and self._monitor_timer.isActive():
             self.stop_monitor()
         self.hide()
         self.tray.show_message("扫码收款助手", "程序已最小化到系统托盘")
